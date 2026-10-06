@@ -521,4 +521,112 @@ class CrossVersionTest {
       host.read("readBackMutableBody", MutableBodyPayload(a = 7).apply { extra = "from-host" })
     }
   }
+
+  // ------------------------------------------------------------------------------------------
+  // @HostName aliases: renamed fields crossing between the trees (CLV-90).
+  // ------------------------------------------------------------------------------------------
+
+  private fun withHost(
+    modules: List<Pair<String, String>>,
+    mainModuleId: String,
+    body: (SkewHost, String) -> Unit,
+  ) {
+    val host = SkewHost(modules)
+    try {
+      host.loadGuest()
+      // callGuestFunction finds its callee among globals: expose the exported readers, as the
+      // withGuest harness does. A wrapper for a name the bundle lacks is only wrong if called.
+      host.installReader(mainModuleId, "readOldIdFromPayload")
+      host.installReader(mainModuleId, "readNewIdFromPayload")
+      body(host, mainModuleId)
+    } finally {
+      host.close()
+    }
+  }
+
+  @Test
+  fun oldGuestOnNewHost() = withHost(
+    GeneratedSkewOldGuest.modules,
+    GeneratedSkewOldGuest.mainModuleId,
+  ) { host, moduleId ->
+    // 42 and "note", never 0 and null: a value that never arrived cannot pass as a default.
+    assertEquals(
+      WirePayload(newId = 42, newLabel = "skew", newNote = "note"),
+      host.evaluateOne("require('$moduleId').app.cash.zipline.bridge.test.provideWirePayload()"),
+    )
+  }
+
+  @Test
+  fun oldGuestReadsNewHostPayload() = withHost(
+    GeneratedSkewOldGuest.modules,
+    GeneratedSkewOldGuest.mainModuleId,
+  ) { host, _ ->
+    // A null field crosses as a JS null through the alias: the old-shape guest sees a Kotlin null.
+    assertEquals(
+      "42|null",
+      host.callGuestFunction(
+        "readOldIdFromPayload",
+        listOf(WirePayload(newId = 42, newLabel = "skew", newNote = null)),
+      ),
+    )
+  }
+
+  @Test
+  fun aliasSetterStaysInSync() = withHost(
+    GeneratedSkewNewGuest.modules,
+    GeneratedSkewNewGuest.mainModuleId,
+  ) { host, moduleId ->
+    // A joined string, so both host decoders are exercised the same way.
+    assertEquals(
+      "written/written",
+      host.evaluateOne(
+        "var o = require('$moduleId').app.cash.zipline.bridge.test.provideWirePayload(); " +
+          "o.label = 'written'; o.newLabel + '/' + o.label",
+      ),
+    )
+  }
+
+  @Test
+  fun newGuestOnNewHost() = withHost(
+    GeneratedSkewNewGuest.modules,
+    GeneratedSkewNewGuest.mainModuleId,
+  ) { host, moduleId ->
+    // Both sides agree on the current names, so no alias or fallback is involved.
+    assertEquals(
+      WirePayload(newId = 42, newLabel = "skew", newNote = null),
+      host.evaluateOne("require('$moduleId').app.cash.zipline.bridge.test.provideWirePayload()"),
+    )
+  }
+
+  @Test
+  fun newGuestReadsNewHostPayload() = withHost(
+    GeneratedSkewNewGuest.modules,
+    GeneratedSkewNewGuest.mainModuleId,
+  ) { host, _ ->
+    // The host writer defines the current name as a data property; the guest reads it there, not
+    // through the old-name alias.
+    assertEquals(
+      "42|null",
+      host.callGuestFunction(
+        "readNewIdFromPayload",
+        listOf(WirePayload(newId = 42, newLabel = "skew", newNote = null)),
+      ),
+    )
+  }
+
+  @Test
+  fun nullFieldStaysJsNull() = withHost(
+    GeneratedSkewNewGuest.modules,
+    GeneratedSkewNewGuest.mainModuleId,
+  ) { host, moduleId ->
+    // The guest's own object, as JS sees it: a Kotlin null is a JS null, and `undefined` (the
+    // reader fallback's trigger) is a different value.
+    assertEquals(
+      true,
+      host.evaluateOne(
+        "var o = require('$moduleId').app.cash.zipline.bridge.test.provideWirePayload(); " +
+          "o.newNote === null && o.newNote !== undefined",
+      ),
+    )
+  }
 }

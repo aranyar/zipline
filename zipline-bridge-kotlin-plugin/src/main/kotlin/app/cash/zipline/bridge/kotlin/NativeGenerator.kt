@@ -302,9 +302,19 @@ internal fun generateNativeBridgeFile(
       // Helpers to emit the common Hermes read/free preamble/suffix. The read also records whether
       // the property arrived, which is the flag bridgeCreate wants. The tag is asked for here and
       // again inside the branches that guard on it: it is a cheap C call, and sharing one variable
-      // across fourteen mutually exclusive branches would have bought nothing.
+      // across fourteen mutually exclusive branches would have bought nothing. A guest that predates
+      // a @HostName rename still carries only the old name, so an undefined current name falls back
+      // to the legacy spelling before anything else reads the handle.
       fun readProperty(): String = buildString {
-        append("val ${field.name}Ref = HermesBridge_createHandle(ctx, jsValHandle, \"$propName\")")
+        val legacy = field.legacyJsName
+        if (legacy != null) {
+          append("var ${field.name}Ref = HermesBridge_createHandle(ctx, jsValHandle, \"$propName\"); ")
+          append("if (HermesBridge_getValueTag(ctx, ${field.name}Ref) == TAG_UNDEFINED) { ")
+          append("HermesBridge_freeHandle(ctx, ${field.name}Ref); ")
+          append("${field.name}Ref = HermesBridge_createHandle(ctx, jsValHandle, \"$legacy\") }")
+        } else {
+          append("val ${field.name}Ref = HermesBridge_createHandle(ctx, jsValHandle, \"$propName\")")
+        }
         if (absentIsDefault) {
           append("\n    val ${field.name}Sent = HermesBridge_getValueTag(ctx, ${field.name}Ref) != TAG_UNDEFINED")
         }
