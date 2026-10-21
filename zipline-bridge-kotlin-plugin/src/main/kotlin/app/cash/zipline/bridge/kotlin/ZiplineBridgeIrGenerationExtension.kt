@@ -47,8 +47,6 @@ class ZiplineBridgeIrGenerationExtension(
     val annotatedClasses = findAnnotatedClasses(moduleFragment)
     val host2JsAnnotatedClasses = findHost2JsAnnotatedClasses(moduleFragment)
 
-    if (annotatedClasses.isEmpty() && host2JsAnnotatedClasses.isEmpty()) return
-
     // Enum entries cross as singleton instances resolved by ordinal, so a mutable (var) property
     // cannot be carried and reading one from the shared singleton would silently corrupt global
     // state. Reject the shape up front, before any bridge is generated.
@@ -68,6 +66,10 @@ class ZiplineBridgeIrGenerationExtension(
 
     // -- CLV-88: compile-time safety subset (platform-independent contract) --
     validateBridgeSafety(moduleFragment, pluginContext, dispatchClasses, host2JsClasses)
+
+    // Nothing left to generate when no bridge-annotated class exists; @Bridged sites are still
+    // validated above, since they need no generated code.
+    if (annotatedClasses.isEmpty() && host2JsClasses.isEmpty()) return
 
     // -- @JsName annotations (stable JS property names for all bridge backends) --
     annotateJsNames(finder, dispatchClasses, pluginContext)
