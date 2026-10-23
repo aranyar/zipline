@@ -186,6 +186,7 @@ tasks {
   // Embed the guest bytecode as base64 constants, shared by jvmTest and nativeTest.
   val generateGuestSource = register("generateGuestSource") {
     dependsOn(compileGuestJs)
+    inputs.dir(layout.buildDirectory.dir("zipline-guest"))
     outputs.dir(generatedGuestDir)
     // Declared, not implied: this task has no inputs at all otherwise, so Gradle calls it
     // UP-TO-DATE forever once the file exists and a rebuilt guest is simply invisible -- the tests
