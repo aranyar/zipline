@@ -53,6 +53,7 @@ import org.jetbrains.kotlin.ir.expressions.impl.IrConstructorCallImpl
 import org.jetbrains.kotlin.ir.expressions.impl.IrGetObjectValueImpl
 import org.jetbrains.kotlin.ir.expressions.impl.IrStringConcatenationImpl
 import org.jetbrains.kotlin.ir.expressions.impl.IrTryImpl
+import org.jetbrains.kotlin.ir.expressions.impl.IrInstanceInitializerCallImpl
 import org.jetbrains.kotlin.ir.symbols.IrSimpleFunctionSymbol
 import org.jetbrains.kotlin.ir.symbols.impl.IrVariableSymbolImpl
 import org.jetbrains.kotlin.ir.types.IrType
@@ -522,7 +523,7 @@ private fun buildRuntimeFactories(
   // actually described is the ES5-only coverage of every test bundle, which hides the accessor route
   // entirely -- see `build the skew pair the way the app is built`.
   factoriesClass.createThisReceiverParameter()
-  factoriesClass.addConstructor {
+  val ctor = factoriesClass.addConstructor {
     visibility = DescriptorVisibilities.PRIVATE
     isPrimary = true
   }
@@ -547,6 +548,12 @@ private fun buildRuntimeFactories(
       +irDelegatingConstructorCall(
         pluginContext.irBuiltIns.anyClass.owner.primaryConstructor
           ?: error("kotlin.Any primary constructor not found"),
+      )
+      +IrInstanceInitializerCallImpl(
+        UNDEFINED_OFFSET,
+        UNDEFINED_OFFSET,
+        factoriesClass.symbol,
+        factoriesClass.defaultType,
       )
     }
   // This constructor needs a real body, and that is not obvious, so the failure mode is written out.
