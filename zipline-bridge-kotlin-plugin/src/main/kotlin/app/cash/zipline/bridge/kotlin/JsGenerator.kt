@@ -400,6 +400,7 @@ internal fun injectModuleLoadBridgeRegistration(
   )
   val factoriesClass =
     buildRuntimeFactories(finder, pluginContext, fileForModule, host2JsClasses, moduleFragment.name.asString())
+  val fieldFallbackSymbol = findFieldFallbackRegister(finder)
 
   // `@JsExport fun __bridgeWarmUpHost2Js(): Boolean` — the host calls this from loadJsModule
   // right after the module is defined (see BRIDGE_WARM_UP_JS host-side). Being exported keeps it
@@ -474,6 +475,19 @@ internal fun injectModuleLoadBridgeRegistration(
             arguments[0] = jsCtor(clazz)
             arguments[1] = irString(alias)
             arguments[2] = irString(aliasTarget)
+          }
+        }
+      }
+      // The host builds this object itself, so a host binary shipped before a rename writes the
+      // value under the pre-rename name and the guest reading the current name sees undefined. The
+      // accessor reads the old name when the current one is not an own property: the mirror image
+      // of the alias above, which serves a host reading a guest object.
+      if (fieldFallbackSymbol != null) {
+        for ((alias, aliasTarget) in hostNameAliases(clazz)) {
+          +irCall(fieldFallbackSymbol).apply {
+            arguments[0] = jsCtor(clazz)
+            arguments[1] = irString(aliasTarget)
+            arguments[2] = irString(alias)
           }
         }
       }
@@ -1377,6 +1391,15 @@ private fun resolveExtensionFun(
  */
 private fun findFieldAliasRegister(finder: DeclarationFinder): IrSimpleFunctionSymbol? = finder.findFunctions(
     CallableId(FqName("app.cash.zipline"), Name.identifier("registerFieldAlias")),
+  ).firstOrNull()
+
+/**
+ * The zipline `registerFieldFallback` helper (jsMain of the annotations artifact), or null when the
+ * annotations artifact on the compile classpath predates it. Null skips fallback emission, which
+ * only costs compatibility with hosts older than a `@HostName` rename.
+ */
+private fun findFieldFallbackRegister(finder: DeclarationFinder): IrSimpleFunctionSymbol? = finder.findFunctions(
+    CallableId(FqName("app.cash.zipline"), Name.identifier("registerFieldFallback")),
   ).firstOrNull()
 
 /** The KClass.js property getter (kotlin.js.KClass.js → JsClass<T>). */
