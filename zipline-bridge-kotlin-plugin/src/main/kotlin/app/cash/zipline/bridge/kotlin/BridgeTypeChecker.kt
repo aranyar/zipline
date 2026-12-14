@@ -638,8 +638,7 @@ private fun IrExpression.constStrings(): List<String> = when (this) {
 private val SUPPRESS_CLASS_ID = ClassId(FqName("kotlin"), Name.identifier("Suppress"))
 
 /** A declaration the bridge plugin itself generated (see [BridgeGeneratedKey]). */
-private fun IrDeclaration.isBridgeGenerated(): Boolean =
-  (origin as? IrDeclarationOrigin.GeneratedByPlugin)?.pluginKey === BridgeGeneratedKey
+private fun IrDeclaration.isBridgeGenerated(): Boolean = (origin as? IrDeclarationOrigin.GeneratedByPlugin)?.pluginKey === BridgeGeneratedKey
 
 private fun IrType?.isEnumType(): Boolean = (this as? IrSimpleType)?.getClass()?.kind == ClassKind.ENUM_CLASS
 

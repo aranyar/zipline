@@ -162,4 +162,3 @@ fun provideWirePayload(): WirePayload = WirePayload(oldId = 42, label = "skew", 
  */
 @JsExport
 fun readOldIdFromPayload(p: WirePayload): String = "${p.oldId}|${if (p.oldNote == null) "null" else p.oldNote}"
-

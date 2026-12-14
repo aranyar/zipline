@@ -180,4 +180,3 @@ fun provideWirePayloadWithNote(): WirePayload = WirePayload(newId = 42, newLabel
 /** New-shape guest code reading a payload the new host built: reads the current field names. */
 @JsExport
 fun readNewIdFromPayload(p: WirePayload): String = "${p.newId}|${if (p.newNote == null) "null" else p.newNote}"
-
