@@ -126,6 +126,36 @@ class BridgeCreateTest {
   }
 
   /**
+   * A dynamic (`Any?`) slot must not make the generated factory's own body unsafe: the body
+   * forwards its `Any?`-typed parameter into the constructor by design, and the values to judge
+   * sit at the host call sites. This is the redwood `UiPropertyChange(id, tag, value: Any?)` shape,
+   * which the `Any?`-slot check rejected as its own false error.
+   */
+  @Test
+  fun `a dynamic slot does not make the generated factory body unsafe`() {
+    val result = compile(
+      SourceFile.kotlin(
+        "DynamicSlot.kt",
+        """
+        package com.example
+
+        import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+        @WithJS2HostBridge
+        class DynamicSlot(val id: Int, val tag: Int, val value: Any?)
+        """,
+      ),
+      plugin = BridgeCreateTestRegistrar(),
+    )
+    assertEquals(KotlinCompilation.ExitCode.OK, result.exitCode, result.messages)
+
+    // And the dynamic value really crosses the factory.
+    val clazz = result.classLoader.loadClass("com.example.DynamicSlot")
+    val built = factoryOf(clazz).invoke(holderOf(clazz), 0, 1, 2, "crossed")
+    assertEquals(listOf(1, 2, "crossed"), readBack(clazz, built, "getId", "getTag", "getValue"))
+  }
+
+  /**
    * The factory's name belongs to the plugin. A bridged class that declares a `bridgeCreate` of its
    * own gets the build failed with the class and the offending member named: keeping both would let a
    * generated host bridge call the user's function and construct a wrong value, and preferring ours

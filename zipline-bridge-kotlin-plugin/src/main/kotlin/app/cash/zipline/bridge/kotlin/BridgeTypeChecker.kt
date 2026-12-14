@@ -379,6 +379,10 @@ private class BridgeSafetyChecker(
       }
 
       override fun visitConstructor(declaration: IrConstructor): IrStatement {
+        // The bridge plugin's own declarations (bridgeCreate, its companion) forward raw
+        // `Any?`-typed parameters into constructors by design; the values to judge sit at the
+        // host call sites that invoke them, not inside them.
+        if (declaration.isBridgeGenerated()) return declaration
         val prev = currentConstructor
         currentConstructor = declaration
         try {
@@ -386,6 +390,16 @@ private class BridgeSafetyChecker(
         } finally {
           currentConstructor = prev
         }
+      }
+
+      override fun visitSimpleFunction(declaration: IrSimpleFunction): IrStatement {
+        if (declaration.isBridgeGenerated()) return declaration
+        return super.visitSimpleFunction(declaration)
+      }
+
+      override fun visitClass(declaration: IrClass): IrStatement {
+        if (declaration.isBridgeGenerated()) return declaration
+        return super.visitClass(declaration)
       }
 
       override fun visitField(declaration: IrField): IrStatement {
@@ -622,6 +636,10 @@ private fun IrExpression.constStrings(): List<String> = when (this) {
 }
 
 private val SUPPRESS_CLASS_ID = ClassId(FqName("kotlin"), Name.identifier("Suppress"))
+
+/** A declaration the bridge plugin itself generated (see [BridgeGeneratedKey]). */
+private fun IrDeclaration.isBridgeGenerated(): Boolean =
+  (origin as? IrDeclarationOrigin.GeneratedByPlugin)?.pluginKey === BridgeGeneratedKey
 
 private fun IrType?.isEnumType(): Boolean = (this as? IrSimpleType)?.getClass()?.kind == ClassKind.ENUM_CLASS
 
