@@ -307,6 +307,46 @@ class ZiplineBridgeKotlinPluginTest {
   }
 
   @Test
+  fun `delegated property is not treated as a JVM field`() {
+    // A `by lazy` property has no field of its own on the JVM: the delegate lives in
+    // `<name>$delegate`, typed `Lkotlin/Lazy;`. Emitting a field lookup for the property name
+    // makes the JNI converter fail with NoSuchFieldError when its init runs.
+    val outputDir = createTempDirectory("zipline-bridge-test")
+    try {
+      val result = compileWithCOutputDir(
+        sourceFile = SourceFile.kotlin(
+          "Mask.kt",
+          """
+          package com.example
+
+          import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+          @WithJS2HostBridge
+          class Mask {
+            val segments: String = ""
+            val capacity: Int by lazy { segments.length }
+          }
+          """,
+        ),
+        cOutputDir = outputDir.toString(),
+      )
+      assertEquals(KotlinCompilation.ExitCode.OK, result.exitCode, result.messages)
+
+      val content = outputDir.resolve("com_example_Mask.cpp").toFile().readText()
+
+      // The plain field still crosses.
+      assertTrue(content.contains("jsObj.asObject(rt).getProperty(rt, \"segments\")"), content)
+      assertTrue(content.contains("SetObjectField(result, _fld_segments, java_segments)"), content)
+
+      // The derived property carries no state of its own.
+      assertFalse(content.contains("_fld_capacity"), content)
+      assertFalse(content.contains("getProperty(rt, \"capacity\")"), content)
+    } finally {
+      outputDir.toFile().deleteRecursively()
+    }
+  }
+
+  @Test
   fun `object fields use bridge_dispatch pattern`() {
     val outputDir = createTempDirectory("zipline-bridge-test")
     try {
@@ -500,12 +540,12 @@ class ZiplineBridgeKotlinPluginTest {
   }
 
   @Test
-  fun `array of any generates full runtime dispatch`() {
+  fun `array field generates per-element converter`() {
     val outputDir = createTempDirectory("zipline-bridge-test")
     try {
       val result = compileWithCOutputDir(
         sourceFile = SourceFile.kotlin(
-          "Mixed.kt",
+          "Strings.kt",
           """
           package com.example
 
@@ -513,7 +553,7 @@ class ZiplineBridgeKotlinPluginTest {
 
           @WithJS2HostBridge
           class MixedBag {
-            val values: Array<Any> = arrayOf(1, "hello", true)
+            val values: Array<String> = arrayOf("hello", "world")
           }
           """,
         ),
@@ -526,19 +566,897 @@ class ZiplineBridgeKotlinPluginTest {
 
       val content = cFile.readText()
 
-      // Per-element converter delegates to the generic boxer (full runtime dispatch)
+      // Per-element converter and array converter are generated
       assertTrue(content.contains("static jobject conv_values_element(JNIEnv *env, jsi::Runtime &rt, const jsi::Value &jsVal)"))
-      assertTrue(content.contains("jsi_value_to_boxed(env, rt, jsVal)"))
-
-      // Array converter creates an object array
       assertTrue(content.contains("static jobject conv_values(JNIEnv *env, jsi::Runtime &rt, const jsi::Value &jsVal)"))
       assertTrue(content.contains("NewObjectArray"))
 
-      // Field descriptor for Array<Any>
-      assertTrue(content.contains("[Lkotlin/Any;"))
+      // Field descriptor for Array<String>
+      assertTrue(content.contains("[Ljava/lang/String;"))
     } finally {
       outputDir.toFile().deleteRecursively()
     }
+  }
+
+  @Test
+  fun `array of any field is rejected`() {
+    val result = compileWithCOutputDir(
+      sourceFile = SourceFile.kotlin(
+        "AnyArr.kt",
+        """
+        package com.example
+
+        import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+        @WithJS2HostBridge
+        class MixedBag {
+          val values: Array<Any> = arrayOf(1, "hello", true)
+        }
+        """,
+      ),
+      cOutputDir = createTempDirectory("zipline-bridge-safety").toString(),
+    )
+    // A collection must have a good element type; Array<Any> is not allowed as a field.
+    assertEquals(KotlinCompilation.ExitCode.COMPILATION_ERROR, result.exitCode, result.messages)
+    assertTrue(result.messages.contains("field 'MixedBag.values' has type 'kotlin.Array' with a non-bridgeable type 'kotlin.Any' at 'element'"), result.messages)
+  }
+
+  // -- CLV-88: bridge safety subset --
+
+  @Test
+  fun `good field types compile`() {
+    val result = compileWithCOutputDir(
+      SourceFile.kotlin(
+        "Good.kt",
+        """
+        package com.example
+
+        import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+        @WithJS2HostBridge
+        class Payload(
+          val i: Int,
+          val s: String,
+          val b: Boolean,
+          val f: Float,
+          val ints: List<Int>,
+          val map: Map<String, Int>,
+          val bytes: ByteArray,
+          val intArr: IntArray,
+          val chars: CharArray,
+          val shorts: ShortArray,
+          val longs: LongArray,
+          val floats: FloatArray,
+          val doubles: DoubleArray,
+          val bools: BooleanArray,
+          val nullableInts: IntArray?,
+          val pair: Pair<Int, String>,
+          val triple: Triple<Int, String, Boolean>,
+          val entry: Map.Entry<String, Int>,
+          val nested: Payload2,
+        )
+
+        @WithJS2HostBridge
+        class Payload2(val x: Int)
+        """,
+      ),
+      cOutputDir = createTempDirectory("zipline-bridge-safety").toString(),
+    )
+    assertEquals(KotlinCompilation.ExitCode.OK, result.exitCode, result.messages)
+  }
+
+  @Test
+  fun `host2js primitive array fields compile clean`() {
+    // The checker allows primitive arrays in both directions; the host->JS runtime converts
+    // them via explicit is-IntArray..is-DoubleArray branches (Host2Js.kt). Guard that the
+    // checker does not reject them.
+    val result = compileWithCOutputDir(
+      SourceFile.kotlin(
+        "HostArrays.kt",
+        """
+        package com.example
+
+        import app.cash.zipline.bridge.support.WithHost2JSBridge
+
+        @WithHost2JSBridge
+        class HostArrays(
+          val ints: IntArray,
+          val bytes: ByteArray,
+          val chars: CharArray,
+          val shorts: ShortArray,
+          val longs: LongArray,
+          val floats: FloatArray,
+          val doubles: DoubleArray,
+          val bools: BooleanArray,
+          val nullableInts: IntArray?,
+        )
+        """,
+      ),
+      cOutputDir = createTempDirectory("zipline-bridge-safety").toString(),
+    )
+    assertEquals(KotlinCompilation.ExitCode.OK, result.exitCode, result.messages)
+  }
+
+  /**
+   * The sink class is compiled first, on its own, and the call site is compiled against its
+   * class files. The call-site compilation never sees the sink's source, so the check can only
+   * work from the annotation read out of the dependency's metadata.
+   */
+  @Test
+  fun `cross-module Any slot write with non-bridge value fails compile`() {
+    val sinkClasses = createTempDirectory("zipline-bridge-cross-sink").toFile()
+    val sink = KotlinCompilation().apply {
+      sources = listOf(
+        SourceFile.kotlin(
+          "Sink.kt",
+          """
+          package com.example.sink
+
+          import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+          @WithJS2HostBridge
+          class Sink(val v: Any?)
+          """,
+        ),
+      )
+      inheritClassPath = true
+      workingDir = sinkClasses
+    }.compile()
+    val sinkClassesDir = sinkClasses.resolve("classes")
+    assertEquals(KotlinCompilation.ExitCode.OK, sink.exitCode, sink.messages)
+
+    val callSite = KotlinCompilation().apply {
+      sources = listOf(
+        SourceFile.kotlin(
+          "CallSite.kt",
+          """
+          package com.example.call
+
+          import com.example.sink.Sink
+
+          class Bad
+
+          val badSink = Sink(Bad())
+          """,
+        ),
+      )
+      inheritClassPath = true
+      classpaths = listOf(sinkClassesDir)
+      compilerPluginRegistrars = listOf(
+        object : CompilerPluginRegistrar() {
+          override val pluginId: String get() = BuildConfig.KOTLIN_PLUGIN_ID
+          override val supportsK2: Boolean get() = true
+
+          override fun ExtensionStorage.registerExtensions(configuration: CompilerConfiguration) {
+            IrGenerationExtension.registerExtension(
+              ZiplineBridgeIrGenerationExtension(createTempDirectory("zipline-bridge-cross-out").toString()),
+            )
+          }
+        },
+      )
+    }.compile()
+    assertEquals(KotlinCompilation.ExitCode.COMPILATION_ERROR, callSite.exitCode, callSite.messages)
+    assertTrue(
+      callSite.messages.contains("value of type 'com.example.call.Bad' assigned to constructor parameter 'v' of 'Sink' cannot cross the bridge"),
+      callSite.messages,
+    )
+  }
+
+  @Test
+  fun `cross-module inherited bridge annotation is honored`() {
+    val baseClasses = createTempDirectory("zipline-bridge-cross-base").toFile()
+    val base = KotlinCompilation().apply {
+      sources = listOf(
+        SourceFile.kotlin(
+          "Base.kt",
+          """
+          package com.example.base
+
+          import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+          @WithJS2HostBridge
+          open class Base(val v: Any?)
+          """,
+        ),
+      )
+      inheritClassPath = true
+      workingDir = baseClasses
+    }.compile()
+    assertEquals(KotlinCompilation.ExitCode.OK, base.exitCode, base.messages)
+
+    val callSite = KotlinCompilation().apply {
+      sources = listOf(
+        SourceFile.kotlin(
+          "Sub.kt",
+          """
+          package com.example.sub
+
+          import com.example.base.Base
+
+          class Bad
+
+          class Sub : Base(make())
+          fun make(): Any? = Bad()
+          """,
+        ),
+      )
+      inheritClassPath = true
+      classpaths = listOf(baseClasses.resolve("classes"))
+      compilerPluginRegistrars = listOf(
+        object : CompilerPluginRegistrar() {
+          override val pluginId: String get() = BuildConfig.KOTLIN_PLUGIN_ID
+          override val supportsK2: Boolean get() = true
+
+          override fun ExtensionStorage.registerExtensions(configuration: CompilerConfiguration) {
+            IrGenerationExtension.registerExtension(
+              ZiplineBridgeIrGenerationExtension(createTempDirectory("zipline-bridge-cross-out2").toString()),
+            )
+          }
+        },
+      )
+    }.compile()
+    assertEquals(KotlinCompilation.ExitCode.COMPILATION_ERROR, callSite.exitCode, callSite.messages)
+  }
+
+  @Test
+  fun `bad field type is rejected`() {
+    val result = compileWithCOutputDir(
+      SourceFile.kotlin(
+        "Bad.kt",
+        """
+        package com.example
+
+        import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+        @WithJS2HostBridge
+        class Bag {
+          val stamp: java.util.UUID = java.util.UUID.randomUUID()
+        }
+        """,
+      ),
+      cOutputDir = createTempDirectory("zipline-bridge-safety").toString(),
+    )
+    assertEquals(KotlinCompilation.ExitCode.COMPILATION_ERROR, result.exitCode, result.messages)
+    assertTrue(result.messages.contains("bridge: field 'Bag.stamp' has type 'java.util.UUID' that cannot cross the bridge"), result.messages)
+  }
+
+  @Test
+  fun `data class with an unbounded type parameter compiles with copy`() {
+    // The synthesized data-class `copy` re-passes its own parameters into the constructor. That
+    // plumbing must not be reported: the caller of `copy` is the site to validate.
+    val result = compileWithCOutputDir(
+      SourceFile.kotlin(
+        "CopyGood.kt",
+        """
+        package com.example
+
+        import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+        @WithJS2HostBridge
+        data class Box<T>(val value: T)
+
+        fun use(box: Box<Int>) = box.copy(value = 1)
+        """,
+      ),
+      cOutputDir = createTempDirectory("zipline-bridge-safety").toString(),
+    )
+    assertEquals(KotlinCompilation.ExitCode.OK, result.exitCode, result.messages)
+  }
+
+  @Test
+  fun `bad value passed to copy is rejected`() {
+    val result = compileWithCOutputDir(
+      SourceFile.kotlin(
+        "CopyBad.kt",
+        """
+        package com.example
+
+        import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+        @WithJS2HostBridge
+        data class Box<T>(val value: T)
+
+        fun use(box: Box<Any?>) = box.copy(value = java.util.UUID.randomUUID())
+        """,
+      ),
+      cOutputDir = createTempDirectory("zipline-bridge-safety").toString(),
+    )
+    assertEquals(KotlinCompilation.ExitCode.COMPILATION_ERROR, result.exitCode, result.messages)
+    assertTrue(result.messages.contains("value of type 'java.util.UUID' assigned to parameter 'value' of 'Box.copy'"), result.messages)
+  }
+
+  @Test
+  fun `collection of an unbounded type parameter is rejected`() {
+    // The element type carries no static guarantee, so the field cannot be proven safe. Strict
+    // by default; only an explicit opt-out may accept it.
+    val result = compileWithCOutputDir(
+      SourceFile.kotlin(
+        "Generic.kt",
+        """
+        package com.example
+
+        import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+        @WithJS2HostBridge
+        class Bag<T>(val items: List<T>, val both: Map<T, T>)
+        """,
+      ),
+      cOutputDir = createTempDirectory("zipline-bridge-safety").toString(),
+    )
+    assertEquals(KotlinCompilation.ExitCode.COMPILATION_ERROR, result.exitCode, result.messages)
+    assertTrue(result.messages.contains("field 'Bag.items' has type 'kotlin.collections.List' with an unbounded type parameter at 'element'"), result.messages)
+    assertTrue(result.messages.contains("field 'Bag.both' has type 'kotlin.collections.Map' with an unbounded type parameter at 'key'"), result.messages)
+  }
+
+  @Test
+  fun `collection of an unbounded type parameter can opt out`() {
+    val result = compileWithCOutputDir(
+      SourceFile.kotlin(
+        "GenericSuppressed.kt",
+        """
+        package com.example
+
+        import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+        @Suppress("BRIDGE_UNSAFE")
+        @WithJS2HostBridge
+        class Bag<T>(val items: List<T>, val both: Map<T, T>)
+        """,
+      ),
+      cOutputDir = createTempDirectory("zipline-bridge-safety").toString(),
+    )
+    assertEquals(KotlinCompilation.ExitCode.OK, result.exitCode, result.messages)
+  }
+
+  @Test
+  fun `container with a bad element type is rejected`() {
+    val result = compileWithCOutputDir(
+      SourceFile.kotlin(
+        "BadContainers.kt",
+        """
+        package com.example
+
+        import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+        @WithJS2HostBridge
+        class Bad(
+          val pair: Pair<java.util.UUID, Int>,
+          val triple: Triple<Int, java.util.UUID, Boolean>,
+          val entry: Map.Entry<String, java.util.UUID>,
+          val nested: List<Pair<java.util.UUID, Int>>,
+        )
+        """,
+      ),
+      cOutputDir = createTempDirectory("zipline-bridge-safety").toString(),
+    )
+    assertEquals(KotlinCompilation.ExitCode.COMPILATION_ERROR, result.exitCode, result.messages)
+    assertTrue(result.messages.contains("field 'Bad.pair' has type 'kotlin.Pair' with a non-bridgeable type 'java.util.UUID' at 'first'"), result.messages)
+    assertTrue(result.messages.contains("field 'Bad.triple' has type 'kotlin.Triple' with a non-bridgeable type 'java.util.UUID' at 'second'"), result.messages)
+    assertTrue(result.messages.contains("field 'Bad.entry' has type 'kotlin.collections.Map.Entry' with a non-bridgeable type 'java.util.UUID' at 'value'"), result.messages)
+    assertTrue(result.messages.contains("field 'Bad.nested' has type 'kotlin.collections.List' with a non-bridgeable type 'java.util.UUID' at 'element.first'"), result.messages)
+  }
+
+  @Test
+  fun `unannotated class is untouched`() {
+    val result = compileWithCOutputDir(
+      SourceFile.kotlin(
+        "Plain.kt",
+        """
+        package com.example
+
+        class Plain {
+          val stamp: java.util.Date = java.util.Date()
+        }
+        """,
+      ),
+      cOutputDir = createTempDirectory("zipline-bridge-safety").toString(),
+    )
+    assertEquals(KotlinCompilation.ExitCode.OK, result.exitCode, result.messages)
+  }
+
+  @Test
+  fun `any field with good initializer compiles`() {
+    val result = compileWithCOutputDir(
+      SourceFile.kotlin(
+        "AnyGood.kt",
+        """
+        package com.example
+
+        import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+        @WithJS2HostBridge
+        class Slot {
+          val value: Any? = 42
+          val text: Any? = "hi"
+          val list: Any? = listOf(1, 2, 3)
+        }
+        """,
+      ),
+      cOutputDir = createTempDirectory("zipline-bridge-safety").toString(),
+    )
+    assertEquals(KotlinCompilation.ExitCode.OK, result.exitCode, result.messages)
+  }
+
+  @Test
+  fun `any field assigned bad value is rejected`() {
+    val result = compileWithCOutputDir(
+      SourceFile.kotlin(
+        "AnyBad.kt",
+        """
+        package com.example
+
+        import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+        @WithJS2HostBridge
+        class Slot {
+          var value: Any? = null
+        }
+
+        fun fill(s: Slot) {
+          s.value = java.util.Date()
+        }
+        """,
+      ),
+      cOutputDir = createTempDirectory("zipline-bridge-safety").toString(),
+    )
+    assertEquals(KotlinCompilation.ExitCode.COMPILATION_ERROR, result.exitCode, result.messages)
+    assertTrue(result.messages.contains("value of type 'java.util.Date' assigned to property 'value' of 'Slot' cannot cross the bridge"), result.messages)
+  }
+
+  @Test
+  fun `any field assigned any value is rejected`() {
+    val result = compileWithCOutputDir(
+      SourceFile.kotlin(
+        "Chain.kt",
+        """
+        package com.example
+
+        import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+        @WithJS2HostBridge
+        class Chain {
+          val a: Any? = "hello"
+          val b: Any? = a
+        }
+        """,
+      ),
+      cOutputDir = createTempDirectory("zipline-bridge-safety").toString(),
+    )
+    assertEquals(KotlinCompilation.ExitCode.COMPILATION_ERROR, result.exitCode, result.messages)
+    assertTrue(result.messages.contains("value of type 'kotlin.Any' assigned to field 'Chain.b' cannot cross the bridge"), result.messages)
+  }
+
+  @Test
+  fun `constructor parameter backed any field is not a false error`() {
+    val result = compileWithCOutputDir(
+      SourceFile.kotlin(
+        "CtorGood.kt",
+        """
+        package com.example
+
+        import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+        @WithJS2HostBridge
+        class Holder(val value: Any?)
+
+        fun make(): Holder = Holder(42)
+        """,
+      ),
+      cOutputDir = createTempDirectory("zipline-bridge-safety").toString(),
+    )
+    assertEquals(KotlinCompilation.ExitCode.OK, result.exitCode, result.messages)
+  }
+
+  @Test
+  fun `constructor argument with any type is rejected`() {
+    val result = compileWithCOutputDir(
+      SourceFile.kotlin(
+        "CtorBad.kt",
+        """
+        package com.example
+
+        import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+        @WithJS2HostBridge
+        class Holder(val value: Any?)
+
+        fun make(x: Any?): Holder = Holder(x)
+        """,
+      ),
+      cOutputDir = createTempDirectory("zipline-bridge-safety").toString(),
+    )
+    assertEquals(KotlinCompilation.ExitCode.COMPILATION_ERROR, result.exitCode, result.messages)
+    assertTrue(
+      result.messages.contains("value of type 'kotlin.Any' assigned to constructor parameter 'value' of 'Holder' cannot cross the bridge"),
+      result.messages,
+    )
+  }
+
+  @Test
+  fun `suppress bridge unsafe on enclosing function allows any argument`() {
+    val result = compileWithCOutputDir(
+      SourceFile.kotlin(
+        "SuppressFn.kt",
+        """
+        package com.example
+
+        import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+        @WithJS2HostBridge
+        class Holder(val value: Any?)
+
+        @Suppress("BRIDGE_UNSAFE")
+        fun make(x: Any?): Holder = Holder(x)
+        """,
+      ),
+      cOutputDir = createTempDirectory("zipline-bridge-safety").toString(),
+    )
+    assertEquals(KotlinCompilation.ExitCode.OK, result.exitCode, result.messages)
+  }
+
+  @Test
+  fun `suppress bridge unsafe on source variable allows any argument`() {
+    val result = compileWithCOutputDir(
+      SourceFile.kotlin(
+        "SuppressVar.kt",
+        """
+        package com.example
+
+        import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+        @WithJS2HostBridge
+        class Holder(val value: Any?)
+
+        fun decode(): Any? = null
+
+        fun make(): Holder {
+          @Suppress("BRIDGE_UNSAFE")
+          val value: Any? = decode()
+          return Holder(value)
+        }
+        """,
+      ),
+      cOutputDir = createTempDirectory("zipline-bridge-safety").toString(),
+    )
+    assertEquals(KotlinCompilation.ExitCode.OK, result.exitCode, result.messages)
+  }
+
+  @Test
+  fun `delegated var in bridge payload is rejected`() {
+    // Its value lives in the delegate, so the receiving side would start from the delegate's
+    // initial value instead of the sender's.
+    val result = compileWithCOutputDir(
+      SourceFile.kotlin(
+        "DelegatedVar.kt",
+        """
+        package com.example
+
+        import app.cash.zipline.bridge.support.WithJS2HostBridge
+        import kotlin.properties.Delegates
+
+        @WithJS2HostBridge
+        class Counter(val label: String) {
+          var count: Int by Delegates.observable(0) { _, _, _ -> }
+        }
+        """,
+      ),
+      cOutputDir = createTempDirectory("zipline-bridge-safety").toString(),
+    )
+    assertEquals(KotlinCompilation.ExitCode.COMPILATION_ERROR, result.exitCode, result.messages)
+    assertTrue(
+      result.messages.contains("'Counter.count' is a delegated `var`, so its value lives in its delegate"),
+      result.messages,
+    )
+  }
+
+  @Test
+  fun `derived delegated val in bridge payload is allowed`() {
+    val result = compileWithCOutputDir(
+      SourceFile.kotlin(
+        "DelegatedVal.kt",
+        """
+        package com.example
+
+        import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+        @WithJS2HostBridge
+        class Mask(val segments: String) {
+          val capacity: Int by lazy { segments.length }
+        }
+        """,
+      ),
+      cOutputDir = createTempDirectory("zipline-bridge-safety").toString(),
+    )
+    assertEquals(KotlinCompilation.ExitCode.OK, result.exitCode, result.messages)
+  }
+
+  @Test
+  fun `suppress bridge unsafe allows delegated var`() {
+    val result = compileWithCOutputDir(
+      SourceFile.kotlin(
+        "DelegatedVarSuppressed.kt",
+        """
+        package com.example
+
+        import app.cash.zipline.bridge.support.WithJS2HostBridge
+        import kotlin.properties.Delegates
+
+        @WithJS2HostBridge
+        class Counter(val label: String) {
+          @Suppress("BRIDGE_UNSAFE")
+          var count: Int by Delegates.observable(0) { _, _, _ -> }
+        }
+        """,
+      ),
+      cOutputDir = createTempDirectory("zipline-bridge-safety").toString(),
+    )
+    assertEquals(KotlinCompilation.ExitCode.OK, result.exitCode, result.messages)
+  }
+
+  @Test
+  fun `suppress bridge unsafe does not silence field type checks`() {
+    val result = compileWithCOutputDir(
+      SourceFile.kotlin(
+        "SuppressField.kt",
+        """
+        package com.example
+
+        import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+        @Suppress("BRIDGE_UNSAFE")
+        @WithJS2HostBridge
+        class Holder(val value: java.util.UUID)
+        """,
+      ),
+      cOutputDir = createTempDirectory("zipline-bridge-safety").toString(),
+    )
+    assertEquals(KotlinCompilation.ExitCode.COMPILATION_ERROR, result.exitCode, result.messages)
+    assertTrue(result.messages.contains("field 'Holder.value' has type 'java.util.UUID' that cannot cross the bridge"), result.messages)
+  }
+
+  @Test
+  fun `enum field crosses js2host only`() {
+    val js2host = compileWithCOutputDir(
+      SourceFile.kotlin(
+        "EnumJs.kt",
+        """
+        package com.example
+
+        import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+        enum class Color { RED }
+
+        @WithJS2HostBridge
+        class Paint(val color: Color)
+        """,
+      ),
+      cOutputDir = createTempDirectory("zipline-bridge-safety").toString(),
+    )
+    assertEquals(KotlinCompilation.ExitCode.OK, js2host.exitCode, js2host.messages)
+
+    val host2js = compileWithCOutputDir(
+      SourceFile.kotlin(
+        "EnumHost.kt",
+        """
+        package com.example
+
+        import app.cash.zipline.bridge.support.WithHost2JSBridge
+
+        enum class Color { RED }
+
+        @WithHost2JSBridge
+        class Paint(val color: Color)
+        """,
+      ),
+      cOutputDir = createTempDirectory("zipline-bridge-safety").toString(),
+    )
+    assertEquals(KotlinCompilation.ExitCode.OK, host2js.exitCode, host2js.messages)
+    assertTrue(
+      host2js.messages.contains("field 'Paint.color' has enum type 'com.example.Color' that cannot cross the host-to-JS bridge as a value"),
+      host2js.messages,
+    )
+  }
+
+  @Test
+  fun `non-final unannotated class field is rejected`() {
+    val result = compileWithCOutputDir(
+      SourceFile.kotlin(
+        "Open.kt",
+        """
+        package com.example
+
+        import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+        open class Base
+
+        @WithJS2HostBridge
+        class Sub(val base: Base)
+        """,
+      ),
+      cOutputDir = createTempDirectory("zipline-bridge-safety").toString(),
+    )
+    // Only a bridge-annotated class (own or inherited) is good; a non-final unannotated
+    // static type is no longer waved through.
+    assertEquals(KotlinCompilation.ExitCode.COMPILATION_ERROR, result.exitCode, result.messages)
+    assertTrue(result.messages.contains("field 'Sub.base' has type 'com.example.Base' that cannot cross the bridge"), result.messages)
+  }
+
+  @Test
+  fun `list of any field is rejected`() {
+    val result = compileWithCOutputDir(
+      SourceFile.kotlin(
+        "ListAny.kt",
+        """
+        package com.example
+
+        import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+        @WithJS2HostBridge
+        class Bag(val items: List<Any?>)
+        """,
+      ),
+      cOutputDir = createTempDirectory("zipline-bridge-safety").toString(),
+    )
+    assertEquals(KotlinCompilation.ExitCode.COMPILATION_ERROR, result.exitCode, result.messages)
+    assertTrue(result.messages.contains("field 'Bag.items' has type 'kotlin.collections.List' with a non-bridgeable type 'kotlin.Any' at 'element'"), result.messages)
+  }
+
+  @Test
+  fun `map with any value field is rejected`() {
+    val result = compileWithCOutputDir(
+      SourceFile.kotlin(
+        "MapAny.kt",
+        """
+        package com.example
+
+        import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+        @WithJS2HostBridge
+        class Bag(val entries: Map<String, Any?>)
+        """,
+      ),
+      cOutputDir = createTempDirectory("zipline-bridge-safety").toString(),
+    )
+    assertEquals(KotlinCompilation.ExitCode.COMPILATION_ERROR, result.exitCode, result.messages)
+    assertTrue(result.messages.contains("field 'Bag.entries' has type 'kotlin.collections.Map' with a non-bridgeable type 'kotlin.Any' at 'value'"), result.messages)
+  }
+
+  @Test
+  fun `function field is allowed`() {
+    val result = compileWithCOutputDir(
+      SourceFile.kotlin(
+        "Fn.kt",
+        """
+        package com.example
+
+        import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+        @WithJS2HostBridge
+        class Actions(
+          val onClick: (() -> Unit)?,
+          val onKey: ((Int) -> Unit)?,
+        )
+        """,
+      ),
+      cOutputDir = createTempDirectory("zipline-bridge-safety").toString(),
+    )
+    assertEquals(KotlinCompilation.ExitCode.OK, result.exitCode, result.messages)
+  }
+
+  @Test
+  fun `subclass of annotated parent is checked`() {
+    val result = compileWithCOutputDir(
+      SourceFile.kotlin(
+        "Sticky.kt",
+        """
+        package com.example
+
+        import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+        @WithJS2HostBridge
+        open class Base
+
+        class Sub(val stamp: java.util.UUID) : Base()
+        """,
+      ),
+      cOutputDir = createTempDirectory("zipline-bridge-safety").toString(),
+    )
+    // Stickiness: Sub inherits @WithJS2HostBridge, so its own fields are validated.
+    assertEquals(KotlinCompilation.ExitCode.COMPILATION_ERROR, result.exitCode, result.messages)
+    assertTrue(result.messages.contains("field 'Sub.stamp' has type 'java.util.UUID' that cannot cross the bridge"), result.messages)
+  }
+
+  @Test
+  fun `sticky host2js subclass inherits enum warning`() {
+    val result = compileWithCOutputDir(
+      SourceFile.kotlin(
+        "StickyHost.kt",
+        """
+        package com.example
+
+        import app.cash.zipline.bridge.support.WithHost2JSBridge
+
+        enum class Color { RED }
+
+        @WithHost2JSBridge
+        open class Base
+
+        class Paint(val color: Color) : Base()
+        """,
+      ),
+      cOutputDir = createTempDirectory("zipline-bridge-safety").toString(),
+    )
+    assertEquals(KotlinCompilation.ExitCode.OK, result.exitCode, result.messages)
+    assertTrue(
+      result.messages.contains("field 'Paint.color' has enum type 'com.example.Color' that cannot cross the host-to-JS bridge as a value"),
+      result.messages,
+    )
+  }
+
+  @Test
+  fun `unbounded type parameter field is checked at writes`() {
+    val ok = compileWithCOutputDir(
+      SourceFile.kotlin(
+        "GenGood.kt",
+        """
+        package com.example
+
+        import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+        @WithJS2HostBridge
+        class Box<T>(val value: T)
+
+        fun make(): Box<String> = Box("hi")
+        """,
+      ),
+      cOutputDir = createTempDirectory("zipline-bridge-safety").toString(),
+    )
+    assertEquals(KotlinCompilation.ExitCode.OK, ok.exitCode, ok.messages)
+
+    val bad = compileWithCOutputDir(
+      SourceFile.kotlin(
+        "GenBad.kt",
+        """
+        package com.example
+
+        import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+        @WithJS2HostBridge
+        class Box<T>(val value: T)
+
+        fun make(x: Any?): Box<Any?> = Box(x)
+        """,
+      ),
+      cOutputDir = createTempDirectory("zipline-bridge-safety").toString(),
+    )
+    // An unbounded type parameter behaves like Any?: the field is allowed, the write is not.
+    assertEquals(KotlinCompilation.ExitCode.COMPILATION_ERROR, bad.exitCode, bad.messages)
+    assertTrue(
+      bad.messages.contains("value of type 'kotlin.Any' assigned to constructor parameter 'value' of 'Box' cannot cross the bridge"),
+      bad.messages,
+    )
+  }
+
+  @Test
+  fun `value class over primitive crosses js2host`() {
+    val result = compileWithCOutputDir(
+      SourceFile.kotlin(
+        "Value.kt",
+        """
+        package com.example
+
+        import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+        @JvmInline
+        value class Wrapped(val v: Int)
+
+        @WithJS2HostBridge
+        class Box(val w: Wrapped)
+        """,
+      ),
+      cOutputDir = createTempDirectory("zipline-bridge-safety").toString(),
+    )
+    assertEquals(KotlinCompilation.ExitCode.OK, result.exitCode, result.messages)
   }
 
   @Test
@@ -1481,7 +2399,170 @@ class ZiplineBridgeKotlinPluginTest {
       outputDir.toFile().deleteRecursively()
     }
   }
+
+  @Test
+  fun `hostname alias generates the reader fallback and the writer alias`() {
+    val outputDir = createTempDirectory("zipline-bridge-test")
+    try {
+      val result = compileWithCOutputDir(
+        sourceFile = SourceFile.kotlin(
+          "Renamed.kt",
+          """
+          package com.example
+
+          import app.cash.zipline.bridge.support.HostName
+          import app.cash.zipline.bridge.support.WithHost2JSBridge
+          import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+          @WithJS2HostBridge
+          @WithHost2JSBridge
+          class Renamed(
+            @HostName("old") val new: Int,
+          )
+          """,
+        ),
+        cOutputDir = outputDir.toString(),
+      )
+      assertEquals(KotlinCompilation.ExitCode.OK, result.exitCode, result.messages)
+
+      val content = outputDir.resolve("com_example_Renamed.cpp").toFile().readText()
+
+      // Reader: the current name first, the pre-rename name only when the current one is undefined.
+      assertTrue(content.contains("jsObj.asObject(rt).getProperty(rt, \"new\")"), content)
+      assertTrue(content.contains("if (js_new.isUndefined()) {"), content)
+      assertTrue(content.contains("js_new = jsObj.asObject(rt).getProperty(rt, \"old\");"), content)
+
+      // Writer: the pre-rename name defined as an accessor alias beside the current one.
+      assertTrue(content.contains("jsiHost2JsDefineFieldAlias(rt, result, \"old\", \"new\");"), content)
+    } finally {
+      outputDir.toFile().deleteRecursively()
+    }
+  }
+
+  @Test
+  fun `unannotated fields emit no alias or fallback`() {
+    val outputDir = createTempDirectory("zipline-bridge-test")
+    try {
+      val result = compileWithCOutputDir(
+        sourceFile = SourceFile.kotlin(
+          "Plain.kt",
+          """
+          package com.example
+
+          import app.cash.zipline.bridge.support.WithHost2JSBridge
+          import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+          @WithJS2HostBridge
+          @WithHost2JSBridge
+          class Plain(val name: String)
+          """,
+        ),
+        cOutputDir = outputDir.toString(),
+      )
+      assertEquals(KotlinCompilation.ExitCode.OK, result.exitCode, result.messages)
+
+      val content = outputDir.resolve("com_example_Plain.cpp").toFile().readText()
+
+      // Classes without @HostName keep the generated code they had: no extra read, no alias.
+      assertFalse(content.contains("getProperty(rt, \"old\")"), content)
+      assertFalse(content.contains("jsiHost2JsDefineFieldAlias"), content)
+    } finally {
+      outputDir.toFile().deleteRecursively()
+    }
+  }
+
+  @Test
+  fun `hostname validation rejects empty, colliding, and shadowing aliases`() {
+    val emptyDir = createTempDirectory("zipline-bridge-test")
+    val collisionDir = createTempDirectory("zipline-bridge-test")
+    val shadowingDir = createTempDirectory("zipline-bridge-test")
+    try {
+      val empty = compileRenamed(
+        emptyDir.toString(),
+        """
+        @WithJS2HostBridge
+        class Empty(@HostName("") val new: Int)
+        """,
+      )
+      assertEquals(KotlinCompilation.ExitCode.COMPILATION_ERROR, empty.exitCode, empty.messages)
+      assertTrue(
+        empty.messages.contains("@HostName(\"\") on com.example.Empty.new: the old name must not be empty"),
+        empty.messages,
+      )
+
+      val collision = compileRenamed(
+        collisionDir.toString(),
+        """
+        @WithJS2HostBridge
+        class Dup(@HostName("old") val a: Int, @HostName("old") val b: Int)
+        """,
+      )
+      assertEquals(KotlinCompilation.ExitCode.COMPILATION_ERROR, collision.exitCode, collision.messages)
+      assertTrue(
+        collision.messages.contains("@HostName collision in com.example.Dup: 'old' is claimed by both a and b"),
+        collision.messages,
+      )
+
+      val shadowing = compileRenamed(
+        shadowingDir.toString(),
+        """
+        @WithJS2HostBridge
+        class Shadow(@HostName("other") val a: Int, val other: Int)
+        """,
+      )
+      assertEquals(KotlinCompilation.ExitCode.COMPILATION_ERROR, shadowing.exitCode, shadowing.messages)
+      assertTrue(
+        shadowing.messages.contains("@HostName on com.example.Shadow.a: 'other' is the current JS name of other"),
+        shadowing.messages,
+      )
+    } finally {
+      emptyDir.toFile().deleteRecursively()
+      collisionDir.toFile().deleteRecursively()
+      shadowingDir.toFile().deleteRecursively()
+    }
+  }
+
+  @Test
+  fun `hostname on an inline value class field is rejected`() {
+    val outputDir = createTempDirectory("zipline-bridge-test")
+    try {
+      val result = compileRenamed(
+        outputDir.toString(),
+        """
+        @WithJS2HostBridge
+        @JvmInline
+        value class Wrapped(@HostName("old") val new: Int)
+        """,
+      )
+      assertEquals(KotlinCompilation.ExitCode.COMPILATION_ERROR, result.exitCode, result.messages)
+      assertTrue(
+        result.messages.contains(
+          "@HostName on com.example.Wrapped.new: inline value class fields cannot carry a name alias",
+        ),
+        result.messages,
+      )
+    } finally {
+      outputDir.toFile().deleteRecursively()
+    }
+  }
 }
+
+/** Compiles one `com.example` source file using `@HostName`, with C generation enabled. */
+@OptIn(ExperimentalCompilerApi::class)
+private fun compileRenamed(cOutputDir: String, body: String): JvmCompilationResult = compileWithCOutputDir(
+    sourceFile = SourceFile.kotlin(
+      "Renamed.kt",
+      """
+      package com.example
+
+      import app.cash.zipline.bridge.support.HostName
+      import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+      $body
+      """,
+    ),
+    cOutputDir = cOutputDir,
+  )
 
 @ExperimentalCompilerApi
 fun compile(
@@ -2154,6 +3235,71 @@ class ZiplineBridgeNativePluginTest {
       // The nested class is built through its enclosing class name, which the import must bring in.
       assertTrue(nestedContent.contains("import com.example.LineHeightStyle"), nestedContent)
       assertTrue(nestedContent.contains("LineHeightStyle.Alignment("), nestedContent)
+    } finally {
+      outputDir.toFile().deleteRecursively()
+    }
+  }
+
+  @Test
+  fun `hostname alias generates the native reader fallback`() {
+    val outputDir = createTempDirectory("zipline-bridge-native-test")
+    try {
+      val result = compileWithNativeOutputDir(
+        sourceFile = SourceFile.kotlin(
+          "Renamed.kt",
+          """
+          package com.example
+          import app.cash.zipline.bridge.support.HostName
+          import app.cash.zipline.bridge.support.WithJS2HostBridge
+          @WithJS2HostBridge
+          class Renamed(@HostName("old") val new: Int)
+          """,
+        ),
+        nativeOutputDir = outputDir.toString(),
+      )
+      assertEquals(KotlinCompilation.ExitCode.OK, result.exitCode, result.messages)
+
+      val content = outputDir.resolve("com_example_Renamed_bridge_native.kt").toFile().readText()
+
+      // The current name is read first; only an undefined value re-reads under the pre-rename name,
+      // and the surviving handle is the one the field decoder uses and frees.
+      assertTrue(
+        content.contains(
+          "var newRef = HermesBridge_createHandle(ctx, jsValHandle, \"new\"); " +
+            "if (HermesBridge_getValueTag(ctx, newRef) == TAG_UNDEFINED) { " +
+            "HermesBridge_freeHandle(ctx, newRef); " +
+            "newRef = HermesBridge_createHandle(ctx, jsValHandle, \"old\") }",
+        ),
+        content,
+      )
+    } finally {
+      outputDir.toFile().deleteRecursively()
+    }
+  }
+
+  @Test
+  fun `unannotated native fields read a single name`() {
+    val outputDir = createTempDirectory("zipline-bridge-native-test")
+    try {
+      val result = compileWithNativeOutputDir(
+        sourceFile = SourceFile.kotlin(
+          "Plain.kt",
+          """
+          package com.example
+          import app.cash.zipline.bridge.support.WithJS2HostBridge
+          @WithJS2HostBridge
+          class Plain(val name: String)
+          """,
+        ),
+        nativeOutputDir = outputDir.toString(),
+      )
+      assertEquals(KotlinCompilation.ExitCode.OK, result.exitCode, result.messages)
+
+      val content = outputDir.resolve("com_example_Plain_bridge_native.kt").toFile().readText()
+
+      // Classes without @HostName keep the generated code they had: one read, no legacy name.
+      assertTrue(content.contains("val nameRef = HermesBridge_createHandle(ctx, jsValHandle, \"name\")"), content)
+      assertFalse(content.contains("\"old\""), content)
     } finally {
       outputDir.toFile().deleteRecursively()
     }

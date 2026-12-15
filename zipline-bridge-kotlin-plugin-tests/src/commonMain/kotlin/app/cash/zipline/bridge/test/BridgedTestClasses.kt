@@ -331,6 +331,9 @@ class BridgedInterfaceImplementation : BridgedInterface {
 /**
  * Test class for generic types with type parameters
  */
+// `List<T>`/`Map<T, U>` with an unbounded T cannot be proven to cross the bridge; these
+// fixtures exercise generic support with known-good instantiations, so they opt out.
+@Suppress("BRIDGE_UNSAFE")
 @WithJS2HostBridge
 @WithHost2JSBridge
 data class BridgedGenericClass<T>(
@@ -341,6 +344,7 @@ data class BridgedGenericClass<T>(
 /**
  * Test class for multiple type parameters
  */
+@Suppress("BRIDGE_UNSAFE")
 @WithJS2HostBridge
 @WithHost2JSBridge
 data class BridgedMultiGenericClass<T, U>(
@@ -517,6 +521,15 @@ class LineHeightStyle {
   data class Alignment(val value: Int)
 }
 
+@WithJS2HostBridge
+@WithHost2JSBridge
+data class BridgedContainers(
+  val pair: Pair<Int, String>,
+  val triple: Triple<Int, String, Boolean>,
+  val entry: Map.Entry<String, Int>,
+  val pairs: List<Pair<Int, String>>,
+)
+
 /** Canonical values used both by the guest providers and the host assertions. */
 object BridgedTestValues {
   val data = BridgedData(id = 7, name = "seven", active = true, ratio = 1.5)
@@ -589,6 +602,13 @@ object BridgedTestValues {
     mapOfLists = mapOf("list1" to listOf(1, 2, 3)),
     listOfMaps = listOf(mapOf("a" to 1, "b" to 2)),
     complexNested = mapOf("outer" to listOf(mapOf(1 to "one", 2 to "two"))),
+  )
+
+  val containers = BridgedContainers(
+    pair = 1 to "one",
+    triple = Triple(1, "one", true),
+    entry = mapOf("k" to 1).entries.first(),
+    pairs = listOf(1 to "one", 2 to "two"),
   )
 
   // Long values: a large positive (needs both low/high halves) and a negative.

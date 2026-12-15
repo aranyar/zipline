@@ -480,4 +480,37 @@ class CrossVersionTest {
       host.read("readBackMutableBody", MutableBodyPayload(a = 7))
     }
   }
+
+  // ------------------------------------------------------------------------------------------
+  // @HostName aliases: renamed fields crossing between the trees (CLV-90).
+  // ------------------------------------------------------------------------------------------
+
+  private fun withHost(
+    modules: List<Pair<String, String>>,
+    mainModuleId: String,
+    body: (SkewHost, String) -> Unit,
+  ) {
+    val host = SkewHost(modules)
+    try {
+      host.loadGuest()
+      body(host, mainModuleId)
+    } finally {
+      host.close()
+    }
+  }
+
+  @Test
+  fun newGuestBundleOnOldHost() = withHost(
+    GeneratedSkewNewGuest.modules,
+    GeneratedSkewNewGuest.mainModuleId,
+  ) { host, moduleId ->
+    // 42 and "note", never 0 and null: a value that never arrived cannot pass as a default, and a
+    // null in this field would be indistinguishable from the alias not working at all.
+    assertEquals(
+      WirePayload(oldId = 42, label = "skew", oldNote = "note"),
+      host.evaluateOne(
+        "require('$moduleId').app.cash.zipline.bridge.test.provideWirePayloadWithNote()",
+      ),
+    )
+  }
 }

@@ -3,6 +3,7 @@ package app.cash.zipline.bridge.kotlin
 import org.jetbrains.kotlin.descriptors.ClassKind
 import org.jetbrains.kotlin.ir.declarations.IrClass
 import org.jetbrains.kotlin.ir.declarations.IrConstructor
+import org.jetbrains.kotlin.ir.declarations.IrDeclarationOrigin
 import org.jetbrains.kotlin.ir.declarations.IrField
 import org.jetbrains.kotlin.ir.declarations.IrModuleFragment
 import org.jetbrains.kotlin.ir.declarations.IrParameterKind
@@ -21,6 +22,7 @@ import org.jetbrains.kotlin.ir.util.hasAnnotation
 import org.jetbrains.kotlin.ir.util.isInterface
 import org.jetbrains.kotlin.ir.util.parentAsClass
 import org.jetbrains.kotlin.ir.util.properties
+import org.jetbrains.kotlin.name.ClassId
 
 // -- Field extraction and class discovery (shared between C, Native, and JS generators) --
 
@@ -116,6 +118,17 @@ internal fun extractFields(annotatedClass: IrClass, includeValBodyFields: Boolea
 }
 
 private fun extractField(property: IrProperty, primaryConstructorParams: Map<String, IrValueParameter>, includeValBodyFields: Boolean): FieldInfo? {
+  // Declarations made by the compiler or a compiler plugin are plumbing, never authored payload
+  // state: a `@Serializable object` keeps its serializer in a generated `$cachedSerializer`
+  // property, whose Kotlin/Native origin is synthetic. Converters must not carry it, and the
+  // safety checks must not report it.
+  if (property.origin.isSynthetic || property.origin is IrDeclarationOrigin.GeneratedByPlugin) return null
+
+  // A delegated property keeps its value in a `<name>$delegate` field typed by the delegate, not
+  // in a field named after the property. The JVM converters address state by field name, so a
+  // delegate cannot cross as a field; the guest computes or reads the value through its accessor.
+  if (property.isDelegated) return null
+
   val type = property.getter?.returnType ?: return null
   val name = property.name.asString()
   val isConstructorParam = name in primaryConstructorParams
@@ -146,6 +159,7 @@ private fun extractField(property: IrProperty, primaryConstructorParams: Map<Str
     isConstructorParam = isConstructorParam,
     jsPropertyName = property.jsName(),
     hasDefault = hasDefault,
+    legacyJsName = property.hostNameAlias(),
   )
 }
 
@@ -160,8 +174,43 @@ private fun IrProperty.resolveBackingField(): IrField? {
   return overridden?.resolveBackingField()
 }
 
+/** The raw `@HostName` value of [property], empty string included; null when the annotation is absent. */
+internal fun hostNameRaw(property: IrProperty): String? {
+  val annotation = property.annotations.firstOrNull {
+    it.symbol.owner.returnType.getClass()?.classId == HOST_NAME_CLASS_ID
+  } ?: return null
+  val argument = annotation.arguments.getOrNull(0) ?: return null
+  return (argument as? org.jetbrains.kotlin.ir.expressions.IrConst)?.value as? String
+}
+
+/** The `@HostName("old")` value of [property]; null when absent or empty. */
+internal fun hostName(property: IrProperty): String? = hostNameRaw(property)?.takeIf { it.isNotEmpty() }
+
+/**
+ * The JS name [property] carried before `@HostName` renamed it, or null when it was never renamed
+ * (or the annotated value is its current name, where the alias would be the property itself).
+ *
+ * Mangled for the same reason [jsName] is: a private or value-class-backed property carries the
+ * old name in its mangled JS spelling on both sides.
+ */
+internal fun IrProperty.hostNameAlias(): String? {
+  val old = hostName(this) ?: return null
+  val current = jsName()
+  val legacy = jsName(old)
+  return legacy.takeIf { it != current }
+}
+
+/**
+ * The `alias to target` JS name pairs of [clazz]: for every property renamed by `@HostName`, the
+ * name it carried before and the name it carries now. Empty when nothing was renamed.
+ */
+internal fun hostNameAliases(clazz: IrClass): List<Pair<String, String>> = clazz.properties.mapNotNull { property ->
+    val alias = property.hostNameAlias() ?: return@mapNotNull null
+    alias to property.jsName()
+  }.toList()
+
 private fun IrProperty.hasBackingField(): Boolean = backingField != null ||
-      //  TODO(gogabr): should I also check for `isFakeOverride`?
+    //  TODO(gogabr): should I also check for `isFakeOverride`?
     overriddenSymbols.singleOrNull { !it.owner.parentAsClass.isInterface }?.owner?.hasBackingField() == true
 
 // Public properties are read through their JS accessor (defineProp), which keeps the plain
@@ -169,23 +218,34 @@ private fun IrProperty.hasBackingField(): Boolean = backingField != null ||
 // backing fields to name_1, name_2, ... per override level, but the accessor is always the
 // plain name. Only properties without an accessor must be read from their backing field:
 // private properties and value-class boxes (both '_1'-mangled).
-private fun IrProperty.jsName(): String {
-  val kotlinName = name.asString()
+internal fun IrProperty.jsName(name: String = this.name.asString()): String {
   val isPrivate =
     visibility == org.jetbrains.kotlin.descriptors.DescriptorVisibilities.PRIVATE
-  return if (isPrivate || isInlineClass(parentAsClass)) "${kotlinName}_1" else kotlinName
+  return if (isPrivate || isInlineClass(parentAsClass)) "${name}_1" else name
 }
 
-internal fun hasWithJS2HostBridgeAnnotation(irClass: IrClass): Boolean {
-  return irClass.annotations.any {
-    it.symbol.owner.returnType.getClass()?.classId == WITH_JS2HOST_BRIDGE_CLASS_ID
-  }
-}
+/**
+ * Whether [irClass] carries `@WithJS2HostBridge`, directly or via an ancestor. Bridge
+ * annotations are sticky: a subclass is discovered, given a converter, and validated as if it
+ * carried the annotation itself, so the crossing guarantee holds across the whole hierarchy.
+ */
+internal fun hasWithJS2HostBridgeAnnotation(irClass: IrClass): Boolean = carriesBridgeAnnotation(irClass, WITH_JS2HOST_BRIDGE_CLASS_ID)
 
-internal fun hasWithHost2JSBridgeAnnotation(irClass: IrClass): Boolean {
-  return irClass.annotations.any {
-    it.symbol.owner.returnType.getClass()?.classId == WITH_HOST2JS_BRIDGE_CLASS_ID
+/** Whether [irClass] carries `@WithHost2JSBridge`, directly or via an ancestor. */
+internal fun hasWithHost2JSBridgeAnnotation(irClass: IrClass): Boolean = carriesBridgeAnnotation(irClass, WITH_HOST2JS_BRIDGE_CLASS_ID)
+
+/**
+ * Walks [irClass] and its supertypes looking for [annotationId]. The visited set guards
+ * against cyclic hierarchies.
+ */
+private fun carriesBridgeAnnotation(irClass: IrClass, annotationId: ClassId): Boolean {
+  val visited = mutableSetOf<IrClass>()
+  fun walk(clazz: IrClass): Boolean {
+    if (!visited.add(clazz)) return false
+    if (clazz.annotations.any { it.symbol.owner.returnType.getClass()?.classId == annotationId }) return true
+    return clazz.superTypes.any { (it as? IrSimpleType)?.getClass()?.let(::walk) == true }
   }
+  return walk(irClass)
 }
 
 /** Check if an [IrClass] is an inline value class. */

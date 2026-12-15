@@ -53,6 +53,12 @@ data class FieldInfo(
    * finds the field absent on the other side may fall back to this default instead of throwing.
    */
   val hasDefault: Boolean = false,
+  /**
+   * The JS property name this field carried before `@HostName` renamed it; null when it was never
+   * renamed (or the annotated name is its current name). The host readers fall back to it and the
+   * host writers define it as an accessor alias beside [jsPropertyName].
+   */
+  val legacyJsName: String? = null,
 ) {
   val ktType: String by lazy {
     // Type parameters (T, U, …) have no classFqName: use the upper bound (or Any when unbounded)
@@ -265,6 +271,8 @@ val kotlinToJvmClass = mapOf(
   "kotlin.collections.Collection" to "java/util/Collection",
   "kotlin.collections.MutableCollection" to "java/util/Collection",
   "kotlin.collections.Iterable" to "java/lang/Iterable",
+  "kotlin.collections.Map.Entry" to "java/util/Map\$Entry",
+  "java.util.Map.Entry" to "java/util/Map\$Entry",
   "kotlin.Function0" to "kotlin/jvm/functions/Function0",
   "kotlin.Function1" to "kotlin/jvm/functions/Function1",
   "kotlin.Function2" to "kotlin/jvm/functions/Function2",
