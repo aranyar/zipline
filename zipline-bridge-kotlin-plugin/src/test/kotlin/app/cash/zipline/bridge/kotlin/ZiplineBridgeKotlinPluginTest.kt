@@ -72,6 +72,37 @@ class ZiplineBridgeKotlinPluginTest {
   }
 
   @Test
+  fun `cOutputDir generates proguard rules for JNI lookups and signatures`() {
+    val outputDir = createTempDirectory("zipline-bridge-proguard")
+    try {
+      val result = compileWithCOutputDir(
+        sourceFile = SourceFile.kotlin(
+          "Bridged.kt",
+          """
+          package com.example
+
+          import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+          @WithJS2HostBridge
+          class Bridged(val name: String = "test")
+          """,
+        ),
+        cOutputDir = outputDir.toString(),
+      )
+      assertEquals(KotlinCompilation.ExitCode.OK, result.exitCode, result.messages)
+
+      val rulesFile = outputDir.resolve(PROGUARD_RULES_FILE).toFile()
+      assertTrue(rulesFile.exists(), "Expected rules file at ${rulesFile.absolutePath}")
+      val rules = rulesFile.readText()
+      assertTrue(rules.contains("-keep class com.example.Bridged { *; }"), rules)
+      assertTrue(rules.contains("-keepnames class kotlin.jvm.internal.DefaultConstructorMarker"), rules)
+      assertFalse(rules.contains("java.lang.IllegalStateException"), rules)
+    } finally {
+      outputDir.toFile().deleteRecursively()
+    }
+  }
+
+  @Test
   fun `annotated class generates bridge file with toJavaObject and bridge_init`() {
     val outputDir = createTempDirectory("zipline-bridge-test")
     try {
