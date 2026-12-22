@@ -73,6 +73,7 @@ internal fun generateBridgeFile(
   annotatedClass: IrClass,
   js2Host: Boolean,
   host2Js: Boolean,
+  proguardRules: ProguardRules,
 ) {
   val fqName = annotatedClass.fqNameWhenAvailable ?: return
   val functionPrefix = cFunctionPrefix(fqName)
@@ -86,6 +87,7 @@ internal fun generateBridgeFile(
   // signatures - needs the *internal* name; a dotted name is rejected by ART as an illegal class
   // name. The dotted form ([protoFqn]) remains the bridge key shared with the guest's registration.
   val jniClassName = targetFqn?.replace('.', '/') ?: buildJniClassName(annotatedClass)
+  proguardRules.addLookupClass(jniClassName)
   val jsClassName = fqName.asString()
   // The class name in mismatch messages is the dotted host FQN, not the JNI internal name: the
   // Kotlin/Native decoder names the same class with dots, and the invariant requires one message
@@ -132,6 +134,14 @@ internal fun generateBridgeFile(
     "(" + constructorFields.joinToString("") { it.jniTypeChar } + ")V"
   }
   val instanceSig = if (isObject) "L${jniClassName.replace(".", "/")};" else ""
+
+  proguardRules.addSignature(constructorSig)
+  defaultCtorSig?.let(proguardRules::addSignature)
+  if (isEnum) proguardRules.addSignature("()[L$jniClassName;")
+  proguardRules.addSignature(instanceSig)
+  for (field in fields) {
+    proguardRules.addSignature(field.jniFieldType)
+  }
 
   val cSource = buildString {
     appendLine("#include <jni.h>")
@@ -233,6 +243,7 @@ internal fun generateBridgeFile(
     }
     if (isCompanion) {
       val outerJni = buildJniClassName(annotatedClass.parent as IrClass)
+      proguardRules.addLookupClass(outerJni)
       appendLine("    {")
       appendLine("        jclass outerLocal = jsiFindClassQuiet(env, \"$outerJni\");")
       appendLine("        if (outerLocal == NULL) { _outerCls = NULL; _companionField = NULL; return; }")
@@ -293,6 +304,8 @@ internal fun generateBridgeFile(
         // unbox-impl lives on the INLINE class, not the holder (the field's JVM type is the boxed
         // inline class), and FindClass takes an internal name, never a JNI descriptor.
         val inlineJni = f.irClass?.let { buildJniClassName(it) } ?: f.ktType.replace('.', '/')
+        proguardRules.addLookupClass(inlineJni)
+        proguardRules.addSignature(unboxSig)
         appendLine("    {")
         appendLine("        jclass _inlineCls = jsiFindClassQuiet(env, \"$inlineJni\");")
         appendLine("        if (_inlineCls != NULL) {")
@@ -1055,6 +1068,7 @@ internal fun generateCBridges(
 ) {
   val js2HostSet = js2HostClasses.toSet()
   val host2JsSet = host2JsClasses.toSet()
+  val proguardRules = ProguardRules()
   for (clazz in (js2HostClasses + host2JsClasses).distinct()) {
     // Interfaces have no JS constructor to export; skip them.
     if (clazz.kind == ClassKind.INTERFACE) continue
@@ -1063,8 +1077,10 @@ internal fun generateCBridges(
       clazz,
       js2Host = clazz in js2HostSet,
       host2Js = clazz in host2JsSet,
+      proguardRules = proguardRules,
     )
   }
+  proguardRules.writeTo(outputDir)
 }
 
 /**
