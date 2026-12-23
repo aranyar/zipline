@@ -190,7 +190,7 @@ static jsi::Value c_intset_find(jsi::Runtime& rt, const jsi::Value& this_val,
       }
       m &= m - 1;
     }
-    if (any_empty_or_deleted(g)) {
+    if (any_empty(g)) {
       break;
     }
     probeIndex += 8;
@@ -335,7 +335,7 @@ static jsi::Value c_int_object_map_find(jsi::Runtime& rt, const jsi::Value& this
       }
       m &= m - 1;
     }
-    if (any_empty_or_deleted(g)) {
+    if (any_empty(g)) {
       break;
     }
     probeIndex += 8;

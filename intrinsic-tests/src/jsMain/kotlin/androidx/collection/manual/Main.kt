@@ -13,6 +13,7 @@ fun main() {
         CircularIntArrayTest() to "CircularIntArray",
         IntSetTest() to "IntSet",
         IntObjectMapTest() to "IntObjectMap",
+        IntCollectionFuzzTest() to "IntCollectionFuzz",
         ScatterSetTest() to "ScatterSet",
         ScatterMapTest() to "ScatterMap",
         CliveTest() to "Clive",
